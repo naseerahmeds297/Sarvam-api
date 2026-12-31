@@ -1,0 +1,355 @@
+name: Build BolScript
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/bolscript
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include(":app")
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          echo "org.gradle.jvmargs=-Xmx3g" >> gradle.properties
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+            id("com.android.application") version "8.7.3"
+            id("org.jetbrains.kotlin.android") version "2.0.21"
+            id("org.jetbrains.kotlin.plugin.compose") version "2.0.21"
+          }
+          android {
+            namespace = "com.bolscript"
+            compileSdk = 35
+            defaultConfig { applicationId = "com.bolscript"; minSdk = 26; targetSdk = 35; versionCode = 1; versionName = "1.0" }
+            compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = "17" }
+            buildFeatures { compose = true }
+          }
+          dependencies {
+            implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+            implementation("androidx.compose.material3:material3")
+            implementation("androidx.activity:activity-compose:1.9.3")
+            implementation("com.squareup.okhttp3:okhttp:4.12.0")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <application android:label="BolScript" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/bolscript/Engine.kt <<'EOF'
+          package com.bolscript
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.media.*
+          import android.os.*
+          import android.util.Base64
+          import androidx.compose.runtime.*
+          import okhttp3.*
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.*
+          import java.io.*
+          import java.nio.*
+          import java.util.concurrent.TimeUnit
+
+          object Engine {
+            var raw by mutableStateOf("")
+            var clean by mutableStateOf("")
+            var outline by mutableStateOf("")
+            var status by mutableStateOf("Ready")
+            var recording by mutableStateOf(false)
+            @Volatile var paused = false
+            var seconds by mutableStateOf(0)
+            var level by mutableStateOf(0f)
+            var cleaning by mutableStateOf(false)
+            var id = System.currentTimeMillis()
+            private val main = Handler(Looper.getMainLooper())
+            private val http = OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS)
+              .readTimeout(180, TimeUnit.SECONDS).build()
+            @Volatile private var ws: WebSocket? = null
+            @Volatile private var open = false
+            @Volatile private var running = false
+            private var key = ""
+
+            private fun connect() {
+              if (!running) return
+              val url = "https://api.sarvam.ai/speech-to-text/ws?language-code=hi-IN&model=saaras:v4" +
+                "&mode=translit&sample_rate=16000&input_audio_codec=pcm_s16le&flush_signal=true"
+              ws = http.newWebSocket(Request.Builder().url(url).header("Api-Subscription-Key", key).build(),
+                object : WebSocketListener() {
+                  override fun onOpen(webSocket: WebSocket, response: Response) {
+                    open = true; main.post { status = "Listening..." }
+                  }
+                  override fun onMessage(webSocket: WebSocket, text: String) {
+                    val j = JSONObject(text)
+                    val d = j.optJSONObject("data") ?: return
+                    main.post {
+                      if (j.optString("type") == "data") {
+                        val t = d.optString("transcript").trim()
+                        if (t.isNotEmpty()) raw = (raw + " " + t).trim()
+                      } else if (j.optString("type") == "error") status = d.optString("message", d.toString())
+                    }
+                  }
+                  override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    retry(webSocket, when {
+                      response?.code == 401 || response?.code == 403 -> "Wrong API key"
+                      response?.code == 402 || response?.code == 429 -> "Credits finished or limit reached"
+                      t is java.net.UnknownHostException -> "No internet. Audio is being saved"
+                      else -> "Reconnecting..."
+                    })
+                  }
+                  override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null); retry(webSocket, "Reconnecting... $reason")
+                  }
+                })
+            }
+
+            private fun retry(old: WebSocket, msg: String) = main.post {
+              if (old === ws && running) {
+                open = false; ws = null; status = msg
+                main.postDelayed({ if (running && ws == null) connect() }, 2000)
+              }
+            }
+
+            @SuppressLint("MissingPermission")
+            fun start(c: Context) {
+              key = c.getSharedPreferences("p", 0).getString("key", "")!!.trim()
+              if (key.isEmpty()) { status = "Add your API key in Settings"; return }
+              running = true; recording = true; paused = false; status = "Connecting..."
+              connect()
+              val file = File(c.getExternalFilesDir(null), "audio_${System.currentTimeMillis()}.wav")
+              Thread {
+                val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                val mic = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                  AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 6400))
+                val out = RandomAccessFile(file, "rw")
+                out.write(ByteArray(44))
+                val buf = ByteArray(3200)
+                val pending = ArrayDeque<String>()
+                var bytes = 0
+                mic.startRecording()
+                while (running) {
+                  val n = mic.read(buf, 0, buf.size)
+                  if (n <= 0) continue
+                  if (!paused) {
+                    out.write(buf, 0, n); bytes += n
+                    pending.addLast(Base64.encodeToString(buf, 0, n, Base64.NO_WRAP))
+                    if (pending.size > 3000) pending.removeFirst()
+                    val s = ByteBuffer.wrap(buf, 0, n).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                    var peak = 0
+                    while (s.hasRemaining()) peak = maxOf(peak, kotlin.math.abs(s.get().toInt()))
+                    val sec = bytes / 32000
+                    main.post { level = peak / 32768f; seconds = sec }
+                  }
+                  var count = 0
+                  while (open && pending.isNotEmpty() && count++ < 3) {
+                    val msg = JSONObject().put("audio", JSONObject().put("data", pending.first())
+                      .put("sample_rate", "16000").put("encoding", "audio/wav"))
+                    if (ws?.send(msg.toString()) != true) break
+                    pending.removeFirst()
+                  }
+                }
+                mic.stop(); mic.release()
+                val h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+                h.put("RIFF".toByteArray()).putInt(36 + bytes).put("WAVEfmt ".toByteArray()).putInt(16)
+                  .putShort(1).putShort(1).putInt(16000).putInt(32000).putShort(2).putShort(16)
+                  .put("data".toByteArray()).putInt(bytes)
+                out.seek(0); out.write(h.array()); out.close()
+              }.start()
+            }
+
+            fun pause() { paused = !paused; level = 0f; if (paused) flush() }
+            private fun flush() { ws?.send("{\"type\":\"flush\"}") }
+
+            fun stop(c: Context) {
+              running = false; recording = false; level = 0f; status = "Finishing..."
+              flush()
+              val old = ws
+              main.postDelayed({
+                old?.close(1000, null)
+                if (!running) { open = false; ws = null; status = "Saved"; save(c) }
+              }, 3000)
+            }
+
+            fun history(c: Context): List<JSONObject> {
+              val f = File(c.filesDir, "history.json")
+              if (!f.exists()) return emptyList()
+              val a = JSONArray(f.readText())
+              return List(a.length()) { a.getJSONObject(it) }
+            }
+
+            fun save(c: Context) {
+              if (raw.isBlank()) return
+              val item = JSONObject().put("id", id).put("raw", raw).put("clean", clean).put("outline", outline)
+              val list = listOf(item) + history(c).filter { it.getLong("id") != id }
+              File(c.filesDir, "history.json").writeText(JSONArray(list).toString())
+            }
+
+            fun load(j: JSONObject) {
+              id = j.getLong("id"); raw = j.getString("raw"); clean = j.optString("clean"); outline = j.optString("outline")
+            }
+            fun fresh() { id = System.currentTimeMillis(); raw = ""; clean = ""; outline = ""; seconds = 0 }
+
+            fun cleanUp(c: Context) {
+              val k = c.getSharedPreferences("p", 0).getString("key", "")!!.trim()
+              val source = raw
+              val forId = id
+              cleaning = true; status = "Cleaning..."
+              val prompt = "You clean a Hinglish voice transcript. Remove fillers (umm, aaa, matlab or like used as filler), " +
+                "stutters and repeats. If the speaker corrects themselves, keep only the correction. Fix a misheard word only " +
+                "when context makes it certain, otherwise mark it [?]. Never add, summarise, translate or reorder. " +
+                "Reply with only the cleaned text in Roman script."
+              val body = JSONObject().put("model", "sarvam-105b").put("temperature", 0.1).put("max_tokens", 4096)
+                .put("messages", JSONArray()
+                  .put(JSONObject().put("role", "system").put("content", prompt))
+                  .put(JSONObject().put("role", "user").put("content", source)))
+              Thread {
+                var result: String? = null
+                var error = ""
+                try {
+                  val req = Request.Builder().url("https://api.sarvam.ai/v2/chat/completions")
+                    .header("api-subscription-key", k)
+                    .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+                  http.newCall(req).execute().use {
+                    val s = it.body!!.string()
+                    if (!it.isSuccessful) error = "Clean failed (${it.code}): ${s.take(150)}"
+                    else {
+                      val choice = JSONObject(s).getJSONArray("choices").getJSONObject(0)
+                      if (choice.optString("finish_reason") == "length") error = "Text too long. Clean a shorter part"
+                      else result = choice.getJSONObject("message").getString("content").substringAfter("</think>").trim()
+                    }
+                  }
+                } catch (e: Exception) { error = "Clean failed: check internet" }
+                main.post {
+                  cleaning = false
+                  if (id == forId && result != null) { clean = result!!; status = "Cleaned"; save(c) } else status = error
+                }
+              }.start()
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/bolscript/MainActivity.kt <<'EOF'
+          package com.bolscript
+          import android.Manifest
+          import android.content.*
+          import android.os.Bundle
+          import android.view.WindowManager
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.*
+          import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.*
+
+          class MainActivity : ComponentActivity() {
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              setContent {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                  Surface(Modifier.fillMaxSize()) { App() }
+                }
+              }
+              window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            override fun onStop() { super.onStop(); Engine.save(this) }
+          }
+
+          @Composable
+          fun App() {
+            val c = LocalContext.current
+            val e = Engine
+            var page by remember { mutableStateOf("main") }
+            var tab by remember { mutableStateOf(0) }
+            val mic = rememberLauncherForActivityResult(RequestPermission()) {
+              if (it) e.start(c) else e.status = "Mic permission is needed (allow it in phone Settings)"
+            }
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)) {
+              Row {
+                TextButton({ page = "main" }) { Text("BolScript") }
+                Spacer(Modifier.weight(1f))
+                TextButton({ e.save(c); page = "history" }, enabled = !e.recording) { Text("History") }
+                TextButton({ page = "settings" }) { Text("Settings") }
+              }
+              if (page == "settings") {
+                val prefs = c.getSharedPreferences("p", 0)
+                var key by remember { mutableStateOf(prefs.getString("key", "")!!) }
+                OutlinedTextField(key, { key = it; prefs.edit().putString("key", it).apply() },
+                  Modifier.fillMaxWidth(), label = { Text("Sarvam API key") }, singleLine = true,
+                  visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+              } else if (page == "history") {
+                var q by remember { mutableStateOf("") }
+                val all = remember { e.history(c) }
+                OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth(), label = { Text("Search") })
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                  all.filter { (it.getString("raw") + it.optString("clean")).contains(q, true) }.forEach { j ->
+                    TextButton({ e.load(j); page = "main" }) { Text(j.getString("raw").take(80)) }
+                  }
+                }
+              } else {
+                OutlinedTextField(e.outline, { e.outline = it }, Modifier.fillMaxWidth().heightIn(max = 140.dp),
+                  label = { Text("My script structure") })
+                TabRow(tab) {
+                  listOf("Raw", "Clean").forEachIndexed { i, n -> Tab(tab == i, { tab = i }, text = { Text(n) }) }
+                }
+                val text = if (tab == 0) e.raw else e.clean
+                val scroll = rememberScrollState()
+                LaunchedEffect(e.raw) { if (e.recording) scroll.animateScrollTo(scroll.maxValue) }
+                Box(Modifier.weight(1f).verticalScroll(scroll)) {
+                  TextField(text, { if (tab == 0) e.raw = it else e.clean = it }, Modifier.fillMaxWidth(),
+                    textStyle = LocalTextStyle.current.copy(fontSize = 20.sp, lineHeight = 30.sp),
+                    placeholder = { Text(if (tab == 0) "Press Record and speak" else "Press Clean") })
+                }
+                Text("%02d:%02d  %s".format(e.seconds / 60, e.seconds % 60, if (e.paused && e.recording) "Paused" else e.status))
+                LinearProgressIndicator(progress = { e.level }, modifier = Modifier.fillMaxWidth())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Button({
+                    if (e.recording) e.stop(c) else mic.launch(Manifest.permission.RECORD_AUDIO)
+                  }, Modifier.weight(1f).height(56.dp), enabled = !e.cleaning) { Text(if (e.recording) "Stop" else "Record") }
+                  Button({ e.pause() }, Modifier.weight(1f).height(56.dp), enabled = e.recording) {
+                    Text(if (e.paused) "Resume" else "Pause")
+                  }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                  TextButton({ e.cleanUp(c) }, enabled = !e.recording && !e.cleaning && e.raw.isNotBlank()) { Text("Clean") }
+                  TextButton({
+                    (c.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                      .setPrimaryClip(ClipData.newPlainText("script", text))
+                  }) { Text("Copy") }
+                  TextButton({
+                    val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+                    c.startActivity(Intent.createChooser(i, "Share"))
+                  }) { Text("Share") }
+                  TextButton({ e.save(c); e.fresh() }, enabled = !e.recording && !e.cleaning) { Text("New") }
+                }
+              }
+            }
+          }
+          EOF
+      - name: Build APK
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BolScript-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
